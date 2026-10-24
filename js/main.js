@@ -12,9 +12,20 @@ import { icon, $, $$, h, esc, toast, modal, confirmBox, promptBox, popover, clos
 const COLORS = ['#1a1a1a', '#1f4fd1', '#d32f2f', '#2e7d32', '#8e24aa', '#ef6c00', '#ffffff'];
 const MARKER_COLORS = ['#ffd400', '#7ee36f', '#ff86c8', '#6ec6ff', '#ffb74d', '#c792ea'];
 const SIZES = {
-  pen: [1, 2.2, 3.5, 6], pencil: [0.8, 1.6, 2.6, 4], marker: [8, 14, 22, 32],
+  pen: [1, 2.2, 3.5, 6], pencil: [0.4, 0.8, 1.6, 2.6, 4], marker: [8, 14, 22, 32],
   shape: [0.8, 1.6, 3, 5], text: [10, 14, 20, 28], eraser: [10, 16, 28, 48],
 };
+// paleta da caixa de cores (editar cores), no estilo do Paint
+const PAINT = [
+  '#000000', '#808080', '#800000', '#808000', '#008000', '#008080', '#000080', '#800080', '#808040', '#004040', '#0080ff', '#004080', '#4000ff', '#804000', '#1a1a1a', '#5d4037',
+  '#ffffff', '#c0c0c0', '#ff0000', '#ffff00', '#00ff00', '#00ffff', '#0000ff', '#ff00ff', '#ffff80', '#00ff80', '#80ffff', '#8080ff', '#ff0080', '#ff8040', '#f5e6c8', '#ffd1dc',
+];
+const palKey = t => t === 'marker' ? 'marker' : 'ink';
+function palette(t) {
+  const k = palKey(t), def = k === 'marker' ? MARKER_COLORS : COLORS, p = prefs().palettes?.[k];
+  return Array.isArray(p) && p.length === def.length ? p.slice() : def.slice();
+}
+function setPalette(t, list) { setPref('palettes', { ...(prefs().palettes || {}), [palKey(t)]: list }); }
 const TOOLS = [
   ['pen', 'pen', 'Caneta'], ['pencil', 'pencil', 'Lápis'], ['marker', 'marker', 'Marca-texto'],
   ['eraser', 'eraser', 'Borracha'], ['shape', 'shapes', 'Formas'], ['text', 'text', 'Texto'], ['lasso', 'lasso', 'Laço (selecionar)'],
@@ -738,6 +749,7 @@ function renderToolbar() {
 function renderOptbar() {
   const ob = $('#optbar');
   const t = ed.tool;
+  if (colorEd && (colorEd.t !== t || t === 'eraser' || t === 'lasso' || t === 'paste' || ed.learn)) closeColorEd(true);
   ob.innerHTML = '';
   $('#b-learn')?.classList.toggle('on', !!ed.learn);
   $('#b-assist')?.classList.toggle('on', !!ed.shapeAssist);
@@ -755,22 +767,22 @@ function renderOptbar() {
   const cfg = ed.cfg[t];
   if (t !== 'eraser') {
     const sw = h('<div class="swatches"></div>');
-    const colors = t === 'marker' ? MARKER_COLORS : COLORS;
-    for (const c of colors) {
-      const b = h(`<button class="swatch ${cfg.color.toLowerCase() === c ? 'on' : ''}" style="--c:${c}" title="${c}"></button>`);
-      b.onclick = () => { ed.setCfg(t, { color: c }); renderToolbar(); };
+    const colors = palette(t), cur = cfg.color.toLowerCase();
+    colors.forEach((c, i) => {
+      const b = h(`<button class="swatch ${cur === c.toLowerCase() ? 'on' : ''}" style="--c:${c}" data-i="${i}"></button>`);
+      b.onclick = () => { ed.setCfg(t, { color: c }); renderToolbar(); if (colorEd) openColorEd(t); };
       sw.appendChild(b);
-    }
-    const custom = h(`<label class="swatch custom ${colors.includes(cfg.color.toLowerCase()) ? '' : 'on'}" style="--c:${cfg.color}" title="Outra cor"><input type="color" value="${cfg.color}"></label>`);
-    $('input', custom).oninput = e => { ed.setCfg(t, { color: e.target.value }); custom.style.setProperty('--c', e.target.value); };
-    $('input', custom).onchange = () => renderToolbar();
-    sw.appendChild(custom);
+    });
+    const edit = h(`<button class="swatch edit ${colorEd ? 'on' : ''}" title="Editar a cor selecionada">${icon('palette', 'sm')}</button>`);
+    edit.onclick = () => { if (colorEd) closeColorEd(); else openColorEd(t); };
+    sw.appendChild(edit);
     ob.appendChild(sw);
   }
 
   const sizes = h('<div class="sizes"></div>');
   for (const s of SIZES[t]) {
-    const vis = t === 'text' ? `<span class="aa" style="font-size:${8 + s / 2.2}px">A</span>` : `<span class="dot" style="width:${Math.min(26, 3 + s * (t === 'marker' ? 0.7 : t === 'eraser' ? 0.45 : 2.2))}px;height:${Math.min(26, 3 + s * (t === 'marker' ? 0.7 : t === 'eraser' ? 0.45 : 2.2))}px"></span>`;
+    const dpx = Math.min(24, t === 'marker' ? 3 + s * 0.7 : t === 'eraser' ? 3 + s * 0.45 : 1.5 + s * 2.7);
+    const vis = t === 'text' ? `<span class="aa" style="font-size:${8 + s / 2.2}px">A</span>` : `<span class="dot" style="width:${dpx}px;height:${dpx}px"></span>`;
     const b = h(`<button class="size ${Math.abs(cfg.size - s) < 0.01 ? 'on' : ''}" title="${String(s).replace('.', ',')}">${vis}</button>`);
     b.onclick = () => { ed.setCfg(t, { size: s }); renderOptbar(); };
     sizes.appendChild(b);
@@ -789,6 +801,82 @@ function renderOptbar() {
     sh.appendChild(fill);
     ob.appendChild(sh);
   }
+}
+
+// ---------- editar cor: faixa logo abaixo da barra, muda a cor do quadradinho selecionado ----------
+let colorEd = null;
+const hex2hsl = hex => {
+  const n = parseInt(hex.slice(1), 16), r = (n >> 16 & 255) / 255, g = (n >> 8 & 255) / 255, b = (n & 255) / 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2, d = mx - mn;
+  let hh = 0, ss = 0;
+  if (d) {
+    ss = d / (1 - Math.abs(2 * l - 1));
+    hh = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+    hh = (hh * 60 + 360) % 360;
+  }
+  return [Math.round(hh), Math.round(ss * 100), Math.round(l * 100)];
+};
+const hsl2hex = (hh, ss, ll) => {
+  ss /= 100; ll /= 100;
+  const k = n => (n + hh / 30) % 12, a = ss * Math.min(ll, 1 - ll);
+  const f = n => Math.round(255 * (ll - a * Math.max(-1, Math.min(k(n) - 3, 9 - k(n), 1))));
+  return '#' + [f(0), f(8), f(4)].map(x => x.toString(16).padStart(2, '0')).join('');
+};
+
+function openColorEd(t) {
+  closeColorEd(true);
+  const cols = palette(t);
+  let slot = cols.findIndex(c => c.toLowerCase() === ed.cfg[t].color.toLowerCase());
+  const el = h(`<div class="colorbar">
+    <div class="cb-grid"></div>
+    <div class="cb-now"><span></span></div>
+    <div class="cb-sl">
+      <label>Matiz<input type="range" min="0" max="359" data-k="0"></label>
+      <label>Sat<input type="range" min="0" max="100" data-k="1"></label>
+      <label>Lum<input type="range" min="0" max="100" data-k="2"></label>
+    </div>
+    <button class="cb-x" title="Fechar">×</button></div>`);
+  const grid = $('.cb-grid', el), now = $('.cb-now span', el), sl = $$('.cb-sl input', el);
+  let hsl = hex2hsl(ed.cfg[t].color);
+  const paintSliders = () => {
+    sl.forEach((r, k) => { r.value = hsl[k]; });
+    sl[0].style.background = `linear-gradient(90deg, ${[0, 60, 120, 180, 240, 300, 359].map(x => hsl2hex(x, 100, 50)).join(',')})`;
+    sl[1].style.background = `linear-gradient(90deg, ${hsl2hex(hsl[0], 0, hsl[2])}, ${hsl2hex(hsl[0], 100, hsl[2])})`;
+    sl[2].style.background = `linear-gradient(90deg, #000, ${hsl2hex(hsl[0], hsl[1], 50)}, #fff)`;
+  };
+  const apply = (c, fromSliders) => {
+    now.style.background = c;
+    if (!fromSliders) { hsl = hex2hsl(c); }
+    paintSliders();
+    ed.setCfg(t, { color: c });
+    if (slot >= 0) {
+      const list = palette(t); list[slot] = c; setPalette(t, list);
+      const b = $(`#optbar .swatch[data-i="${slot}"]`); if (b) b.style.setProperty('--c', c);
+    }
+    $$('.cb-grid button', el).forEach(b => b.classList.toggle('on', b.dataset.c === c.toLowerCase()));
+  };
+  for (const c of PAINT) {
+    const b = h(`<button class="swatch" style="--c:${c}" data-c="${c}"></button>`);
+    b.onclick = () => apply(c);
+    grid.appendChild(b);
+  }
+  sl.forEach(r => { r.oninput = () => { hsl[+r.dataset.k] = +r.value; apply(hsl2hex(...hsl), true); }; });
+  $('.cb-x', el).onclick = () => closeColorEd();
+  el.addEventListener('pointerdown', e => e.stopPropagation());
+  $('#stage').appendChild(el);
+  // alinha com as cores da barra (sem sair da tela)
+  const sr = $('#stage').getBoundingClientRect(), wr = $('#optbar .swatches')?.getBoundingClientRect();
+  if (wr) el.style.left = Math.max(2, Math.min(sr.width - el.offsetWidth - 2, wr.left - sr.left)) + 'px';
+  now.style.background = ed.cfg[t].color;
+  paintSliders();
+  $$('.cb-grid button', el).forEach(b => b.classList.toggle('on', b.dataset.c === ed.cfg[t].color.toLowerCase()));
+  colorEd = { t, el };
+  $('#optbar .swatch.edit')?.classList.add('on');
+}
+function closeColorEd(quiet) {
+  if (!colorEd) return;
+  colorEd.el.remove(); colorEd = null;
+  if (!quiet) $('#optbar .swatch.edit')?.classList.remove('on');
 }
 
 function shapeMenu(anchor) {

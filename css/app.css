@@ -567,11 +567,11 @@ img, svg { -webkit-user-drag: none; }
 .save-btn { padding: 0 8px; min-width: 40px; }
 .docs-btn { max-width: 150px; }
 .topbar .icon-btn, .topbar .tool { width: 35px; height: 38px; }
-.optbar { gap: 4px; }
-.optbar .swatch { width: 22px; height: 22px; }
+.optbar { gap: 4px; padding: 0 3px; }
+.optbar .swatch { width: 21px; height: 22px; }
 .optbar .swatches { gap: 2px; }
-.optbar .size { width: 30px; height: 32px; }
-.docs-btn { max-width: 130px; }
+.optbar .size { width: 26px; height: 32px; }
+.docs-btn { max-width: 108px; }
 @media (max-width: 800px) {
   .topbar .icon-btn, .topbar .tool { width: 32px; }
   .tb-group { padding: 0 2px; }
@@ -625,3 +625,21 @@ img, svg { -webkit-user-drag: none; }
 .calc-flags { height: 14px; }
 .calc-keys { grid-template-columns: repeat(10, minmax(0, 1fr)); }
 .ck { min-width: 0; overflow: hidden; }
+
+/* cor: último quadradinho edita a cor selecionada */
+.swatch.edit { background: var(--face); box-shadow: var(--raised); display: grid; place-items: center; padding: 0; color: #000; }
+.swatch.edit svg { width: 16px; height: 16px; }
+.swatch.edit.on { box-shadow: var(--field); outline: 0; }
+.swatch.edit.on::before { display: none; }
+.colorbar { position: absolute; top: 2px; left: 2px; z-index: 45; display: flex; align-items: center; gap: 6px; padding: 4px 4px 4px 6px; background: var(--face); box-shadow: var(--raised), 2px 2px 0 rgba(0,0,0,.5); user-select: none; touch-action: none; }
+.cb-grid { display: grid; grid-template-columns: repeat(16, 18px); grid-auto-rows: 18px; gap: 2px; padding: 2px; box-shadow: var(--thin-in); }
+.cb-grid .swatch { width: 18px; height: 18px; }
+.cb-grid .swatch.on { outline-offset: 0; }
+.cb-now { width: 40px; height: 40px; padding: 3px; box-shadow: var(--field); background: #fff; box-sizing: border-box; }
+.cb-now span { display: block; width: 100%; height: 100%; }
+.cb-sl { display: grid; gap: 1px; font-size: 12px; }
+.cb-sl label { display: grid; grid-template-columns: 42px 120px; align-items: center; }
+.cb-sl input[type=range] { -webkit-appearance: none; appearance: none; height: 10px; margin: 0; box-shadow: var(--field); background: #fff; }
+.cb-sl input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 9px; height: 14px; background: var(--face); box-shadow: var(--raised); border: 0; }
+.cb-x { width: 22px; height: 20px; padding: 0; align-self: flex-start; font-weight: 700; line-height: 1; }
+@media (max-width: 800px) { .cb-sl label { grid-template-columns: 40px 80px; } .cb-grid { grid-template-columns: repeat(16, 15px); grid-auto-rows: 15px; } .cb-grid .swatch { width: 15px; height: 15px; } }
