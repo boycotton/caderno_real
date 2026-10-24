@@ -364,7 +364,7 @@ export class Editor {
     if (!v.liveDone?.length) return;
     v.liveDone = v.liveDone.filter(x => { if (x.ver <= ver) { for (const t of x.tiles) { t.c.width = 0; t.c.remove(); } return false; } return true; });
   }
-  _dropPred() { if (this._pred) this._pred.c.style.visibility = 'hidden'; }
+
 
   // Desenha um pedaço da página (fundo + anotações) num canvas, em `scale` pixels por ponto.
   async renderRegion(p, r, scale, { ink = true } = {}) {
@@ -987,7 +987,6 @@ export class Editor {
         g.obj.pts.push([q.x, q.y, pr]);
       }
       this._drawLive();
-      this._drawPredicted(e, g);
     } else if (g.tool === 'eraser') {
       for (const ce of list) this._eraseAt(g, this._pagePoint(ce, g.pageIndex));
       this._drawEraserCursor(g.pageIndex, pt);
@@ -1006,7 +1005,6 @@ export class Editor {
     if (g?.stats?.n > 3) { const st = g.stats; this.hooks.onPenStats?.({ ev: st.n, gap: st.gaps / st.n, max: st.max, work: st.work / st.n, ptsPerEv: st.pts / st.n }); }
     this.gesture = null;
     this._vr = null;
-    this._dropPred();
     if (e.pointerType === 'pen') this.activePen = null;
     if (!g) return;
     if (g.tool === 'learn') { this.hooks.onLearn?.(0, null, e, 'up'); return; }
@@ -1091,7 +1089,7 @@ export class Editor {
     const r = recognize(g.obj.pts);
     if (!r) return;
     g.snapped = true;
-    this._retireLive(g, null); g.tiles = null; this._dropPred();
+    this._retireLive(g, null); g.tiles = null;
     g.obj = { t: 'shape', color: g.obj.color, size: Math.max(0.8, g.obj.size * (g.tool === 'pencil' ? 0.9 : 0.75)), fill: null, ...r };
     this._drawLiveObj(g.pageIndex, g.obj);
     if (r.kind === 'line' || r.kind === 'arrow') this._drawAngle(g.pageIndex, this._lineSnap(g.page, r.x1, r.y1, r.x2, r.y2));
@@ -1146,7 +1144,7 @@ export class Editor {
   _cancelDraw() {
     const g = this.gesture;
     if (g) clearTimeout(g.holdT);
-    if (g) { this._retireLive(g, null); this._dropPred(); }
+    if (g) this._retireLive(g, null);
     this._vr = null;
     if (g?.tool === 'eraser' && g.removed.size) { g.page.objs = g.before; this._refreshPage(g.page); }
     if (g?.tool === 'move' || g?.tool === 'scale') { this.sel.moving = false; this._refreshPage(this.pageById(this.sel.pageId)); this._placeSelection(); }
@@ -1239,46 +1237,6 @@ export class Editor {
       drawStrokeSegs(t.ctx, o, from);
     }
     g.liveN = n;
-  }
-
-  // Ponta prevista: o Chrome estima onde a caneta vai estar no próximo quadro; um pedacinho curto é desenhado
-  // num canvas pequeno à parte (apagado e refeito a cada quadro), o que esconde parte do atraso da tela.
-  _drawPredicted(e, g) {
-    const pe = e.getPredictedEvents?.();
-    const o = g.obj;
-    if (!pe?.length || o.tool === 'marker' || !g.tiles) return this._dropPred();
-    const last = o.pts[o.pts.length - 1];
-    const q = this._pagePoint(pe[pe.length - 1], g.pageIndex);
-    const z = this.zoom, d = this.dpr;
-    let dx = (q.x - last[0]) * z, dy = (q.y - last[1]) * z;
-    const len = Math.hypot(dx, dy);
-    if (len < 0.5) return this._dropPred();
-    const MAXL = 14;
-    if (len > MAXL) { dx *= MAXL / len; dy *= MAXL / len; }
-    const v = this.views.get(g.page.id);
-    if (!v) return;
-    const S = 48;
-    let pr = this._pred;
-    if (!pr || pr.c.parentNode !== v.el || pr.dpr !== d) {
-      if (pr) pr.c.remove();
-      const c = document.createElement('canvas');
-      c.className = 'live';
-      c.width = c.height = Math.ceil(S * d);
-      c.style.cssText = `left:0;top:0;width:${S}px;height:${S}px`;
-      v.el.appendChild(c);
-      pr = this._pred = { c, ctx: c.getContext('2d'), dpr: d };
-    }
-    const ox = last[0] * z - S / 2, oy = last[1] * z - S / 2;
-    const ctx = pr.ctx;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, pr.c.width, pr.c.height);
-    ctx.setTransform(d, 0, 0, d, 0, 0);
-    ctx.strokeStyle = o.color; ctx.lineCap = 'round';
-    ctx.lineWidth = strokeWidth(o, last[2]) * z;
-    ctx.beginPath(); ctx.moveTo(S / 2, S / 2); ctx.lineTo(S / 2 + dx, S / 2 + dy); ctx.stroke();
-    pr.c.style.transform = `translate(${ox}px,${oy}px)`;
-    pr.c.style.visibility = '';
-    if (pr.c.nextSibling) v.el.appendChild(pr.c);
   }
 
   _drawLiveObj(i, o) {
