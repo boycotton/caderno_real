@@ -608,6 +608,7 @@ img, svg { -webkit-user-drag: none; }
 .ck.red { color: #c00000; }
 
 .page canvas.detail { inset: auto; pointer-events: none; }
+.page canvas.live { inset: auto; pointer-events: none; }
 #viewer.snipping { cursor: crosshair; }
 
 #pageind { cursor: pointer; }

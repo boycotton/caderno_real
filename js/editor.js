@@ -7,6 +7,23 @@ import { prefs, setPref } from './store.js';
 const GAP = 18, PAD = 18;
 const MAXPX = 6e6;          // limite de pixels por canvas (memória do tablet; acima disso o Android pinta de preto)
 const UNDO_MAX = 250;
+const TILE = 128;           // traço ao vivo: quadradinhos de 128 px (só os tocados pela caneta mudam a cada quadro)
+
+// As camadas fixas (fundo, tinta, detalhe) são desenhadas num canvas fora da tela e exibidas como imagem pronta
+// (canvas "bitmaprenderer"). Assim o Chrome não precisa reenviar essas camadas grandes a cada quadro em que a
+// caneta desenha; só os quadradinhos do traço ao vivo mudam.
+function makeDisplay(cls, opaque) {
+  const d = document.createElement('canvas');
+  d.className = cls;
+  d._r = d.getContext('bitmaprenderer', { alpha: !opaque });
+  return d;
+}
+function snapshot(c) { return createImageBitmap(c).catch(() => null); }
+function show(disp, bm) {
+  if (!bm) return;
+  if (disp._r) disp._r.transferFromImageBitmap(bm);
+  else { disp.width = bm.width; disp.height = bm.height; disp.getContext('2d').drawImage(bm, 0, 0); bm.close?.(); }
+}
 
 export const DEFAULT_CFG = {
   pen:    { color: '#1a1a1a', size: 2.2 },
@@ -27,7 +44,6 @@ export class Editor {
     this.overlay = root.querySelector('#overlay');
     // sem 'desynchronized': em tablets Android esse modo deixa o fundo transparente preto
     this._makeOverlay(false);
-    this._setupInkPresenter();
     this.doc = null;
     this.views = new Map();
     this.layout = [];
@@ -265,18 +281,16 @@ export class Editor {
       const seq = (v.dtSeq = (v.dtSeq || 0) + 1);
       const base = await this.renderRegion(p, { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, s, { ink: false });
       if (!base || v.dead || v.dtSeq !== seq || this.zoom !== z) continue;
-      let c = v.dt?.c;
+      let c = v.dt?.c, disp = v.dt?.d;
       if (!c) {
-        c = document.createElement('canvas'); c.className = 'detail';
-        // opaca: o Chrome esconde (não recompõe) o que está por baixo. Sem "desynchronized": no Android esse modo
-        // segura a atualização da tela e o traço só aparecia de uma vez depois.
+        c = document.createElement('canvas');
         c.getContext('2d', { alpha: false });
         c.addEventListener('contextrestored', () => { if (v.dt?.c === c) { v.dt.z = 0; this._scheduleDetail(); } });
-        v.el.appendChild(c);
+        disp = makeDisplay('detail', true);
       }
+      if (v.dt?.base && v.dt.base !== base) v.dt.base.width = 0;
       c.width = base.width; c.height = base.height;
-      c.style.left = x0 * z + 'px'; c.style.top = y0 * z + 'px'; c.style.width = (x1 - x0) * z + 'px'; c.style.height = (y1 - y0) * z + 'px';
-      v.dt = { c, base, x: x0, y: y0, w: x1 - x0, h: y1 - y0, s, z };
+      v.dt = { c, d: disp, base, x: x0, y: y0, w: x1 - x0, h: y1 - y0, s, z, pos: `left:${x0 * z}px;top:${y0 * z}px;width:${(x1 - x0) * z}px;height:${(y1 - y0) * z}px` };
       this._composeDetail(v);
     }
   }
@@ -290,12 +304,67 @@ export class Editor {
     ctx.setTransform(d.s, 0, 0, d.s, -d.x * d.s, -d.y * d.s);
     const hide = this.sel?.moving && this.sel.pageId === v.page.id ? this.sel.ids : null;
     for (const o of v.page.objs) if (!hide || !hide.has(o.id)) drawObj(ctx, o);
+    this._present(v);
   }
 
   _dropDetail(v) {
     if (!v.dt) return;
-    v.dt.c.width = 0; v.dt.c.remove(); v.dt.base.width = 0; v.dt = null;
+    v.dt.c.width = 0; v.dt.d.remove(); v.dt.base.width = 0; v.dt = null;
   }
+
+  // Atualiza as imagens exibidas (tinta e detalhe) a partir dos canvases de trabalho. Pedidos seguidos
+  // viram um só; quando a imagem nova entra, os quadradinhos do traço ao vivo já incluídos nela saem.
+  _present(v) {
+    v.ver = (v.ver || 0) + 1;
+    if (v._pq) { v._again = true; return; }
+    v._pq = (async () => {
+      do {
+        v._again = false;
+        const ver = v.ver, ink = v.ink, dt = v.dt;
+        const [bi, bd] = await Promise.all([ink ? snapshot(ink.c) : null, dt ? snapshot(dt.c) : null]);
+        if (v.dead) { bi?.close(); bd?.close(); break; }
+        if (bi) { if (v.ink === ink) show(ink.d, bi); else bi.close(); }
+        if (bd) {
+          if (v.dt === dt) {
+            show(dt.d, bd);
+            if (dt.d.style.cssText !== dt.pos) dt.d.style.cssText = dt.pos;
+            if (!dt.d.parentNode) v.el.insertBefore(dt.d, v.ink?.d?.nextSibling || null);
+          } else bd.close();
+        }
+        this._dropLive(v, ver);
+      } while (v._again && !v.dead);
+      v._pq = null;
+    })();
+  }
+
+  // ---------- traço ao vivo em quadradinhos ----------
+  _liveTile(g, v, tx, ty) {
+    const key = tx + ',' + ty;
+    let t = g.tiles.get(key);
+    if (!t) {
+      const c = document.createElement('canvas');
+      c.className = 'live';
+      c.width = c.height = Math.ceil(TILE * this.dpr);
+      c.style.cssText = `left:${tx * TILE}px;top:${ty * TILE}px;width:${TILE}px;height:${TILE}px`;
+      v.el.appendChild(c);
+      t = { c, ctx: c.getContext('2d'), tx, ty };
+      g.tiles.set(key, t);
+    }
+    return t;
+  }
+
+  // o traço terminou e já foi para as camadas fixas: os quadradinhos saem quando a imagem nova aparecer
+  _retireLive(g, v) {
+    if (!g.tiles?.size) return;
+    if (!v) { for (const t of g.tiles.values()) t.c.remove(); return; }
+    (v.liveDone || (v.liveDone = [])).push({ ver: v.ver || 0, tiles: [...g.tiles.values()] });
+    if (!v._pq && !v.inkDirty) this._dropLive(v, v.ver);
+  }
+  _dropLive(v, ver) {
+    if (!v.liveDone?.length) return;
+    v.liveDone = v.liveDone.filter(x => { if (x.ver <= ver) { for (const t of x.tiles) { t.c.width = 0; t.c.remove(); } return false; } return true; });
+  }
+  _dropPred() { if (this._pred) this._pred.c.style.visibility = 'hidden'; }
 
   // Desenha um pedaço da página (fundo + anotações) num canvas, em `scale` pixels por ponto.
   async renderRegion(p, r, scale, { ink = true } = {}) {
@@ -324,8 +393,10 @@ export class Editor {
 
   _dropView(v, hard = false) {
     if (v.task) { try { v.task.cancel(); } catch {} v.task = null; }
-    for (const k of ['base', 'ink']) if (v[k]) { v[k].width = 0; v[k].height = 0; v[k].remove(); v[k] = null; }
+    if (v.base) { v.base.remove(); v.base = null; }
+    if (v.ink) { v.ink.c.width = 0; v.ink.d.remove(); v.ink = null; }
     this._dropDetail(v);
+    if (v.liveDone) { for (const x of v.liveDone) for (const t of x.tiles) t.c.remove(); v.liveDone = []; }
     v.baseZoom = 0; v.inkZoom = 0; v.inkDirty = true; v.busy = false;
     if (hard) v.dead = true;
   }
@@ -336,8 +407,6 @@ export class Editor {
     const pr = this._pxRatio(p);
     v.busy = true;
     const c = document.createElement('canvas');
-    c.className = 'base';
-    this._watchLoss(c, v);
     c.width = Math.max(1, Math.floor(p.w * pr));
     c.height = Math.max(1, Math.floor(p.h * pr));
     const ctx = c.getContext('2d');
@@ -363,11 +432,14 @@ export class Editor {
       if (e?.name !== 'RenderingCancelledException') console.warn('falha ao desenhar página', e);
       return;
     }
+    const bm = v.dead ? null : await snapshot(c);
+    c.width = 0;
     v.busy = false;
-    if (v.dead) { c.width = 0; return; }
-    if (v.base) { v.base.width = 0; v.base.remove(); }
-    v.el.prepend(c);
-    v.base = c;
+    if (v.dead || !bm) { bm?.close(); if (!v.dead) v.baseZoom = 0; return; }
+    const d = makeDisplay('base', true);
+    show(d, bm);
+    if (v.base) v.base.replaceWith(d); else v.el.prepend(d);
+    v.base = d;
     v.baseZoom = z;
     if (this.zoom !== z) this._scheduleRender();
   }
@@ -375,9 +447,14 @@ export class Editor {
   _renderInk(v) {
     const p = v.page;
     const pr = this._pxRatio(p);
-    let c = v.ink;
     const W = Math.max(1, Math.floor(p.w * pr)), H = Math.max(1, Math.floor(p.h * pr));
-    if (!c) { c = document.createElement('canvas'); c.className = 'ink'; this._watchLoss(c, v); v.el.appendChild(c); v.ink = c; }
+    if (!v.ink) {
+      const c = document.createElement('canvas'); this._watchLoss(c, v);
+      const d = makeDisplay('ink', false);
+      if (v.base?.nextSibling) v.el.insertBefore(d, v.base.nextSibling); else if (v.base) v.el.appendChild(d); else v.el.prepend(d);
+      v.ink = { c, d };
+    }
+    const c = v.ink.c;
     if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
     const ctx = c.getContext('2d');
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -387,7 +464,8 @@ export class Editor {
     for (const o of p.objs) if (!hide || !hide.has(o.id)) drawObj(ctx, o);
     v.inkZoom = this.zoom;
     v.inkDirty = false;
-    if (v.dt) { if (v.dt.z === this.zoom) this._composeDetail(v); else this._dropDetail(v); }
+    if (v.dt && v.dt.z !== this.zoom) this._dropDetail(v);
+    if (v.dt) this._composeDetail(v); else this._present(v);
   }
 
   // se o Android tirar a memória de um canvas, ele volta vazio: manda redesenhar
@@ -399,15 +477,17 @@ export class Editor {
     const w = this.viewer.clientWidth, hgt = this.viewer.clientHeight;
     this.overlay.width = 0;
     this.overlay.width = Math.round(w * this.dpr); this.overlay.height = Math.round(hgt * this.dpr);
+    this._ovOn = false; this.overlay.style.visibility = 'hidden';
   }
 
   _inkAdd(p, o, { skipDetail = false } = {}) {
     const v = this.views.get(p.id);
     if (!v?.ink || v.inkDirty) { if (v) { v.inkDirty = true; this._scheduleRender(); } return; }
-    const ctx = v.ink.getContext('2d');
-    ctx.setTransform(v.ink.width / p.w, 0, 0, v.ink.height / p.h, 0, 0);
+    const ic = v.ink.c, ctx = ic.getContext('2d');
+    ctx.setTransform(ic.width / p.w, 0, 0, ic.height / p.h, 0, 0);
     drawObj(ctx, o);
     if (v.dt && !skipDetail) { const d = v.dt, dc = d.c.getContext('2d'); dc.setTransform(d.s, 0, 0, d.s, -d.x * d.s, -d.y * d.s); drawObj(dc, o); }
+    this._present(v);
   }
 
   _refreshPage(p) {
@@ -551,7 +631,7 @@ export class Editor {
   }
 
   _local(e) {
-    const r = this.viewer.getBoundingClientRect();
+    const r = this._vr || this.viewer.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   }
 
@@ -803,17 +883,16 @@ export class Editor {
     c.id = 'overlay';
     old.replaceWith(c);
     this.overlay = c;
-    this.octx = (low && c.getContext('2d', { desynchronized: true })) || c.getContext('2d');
-    this.lowLatency = !!low && !!this.octx.getContextAttributes?.().desynchronized;
+    this._octx = (low && c.getContext('2d', { desynchronized: true })) || c.getContext('2d');
+    this.lowLatency = !!low && !!this._octx.getContextAttributes?.().desynchronized;
+    c.style.visibility = 'hidden'; this._ovOn = false;
     this._vw = 0;
     this._onResize?.();
   }
-  async _setupInkPresenter() {
-    try { if (navigator.ink?.requestPresenter) this._ink = await navigator.ink.requestPresenter({ presentationArea: this.viewer }); } catch { this._ink = null; }
-  }
-  _inkTrail(e, g) {
-    if (!this._ink || !e.isTrusted) return;
-    try { this._ink.updateInkTrailStartPoint(e, { color: g.obj.color, diameter: Math.max(1, strokeWidth(g.obj, 0.5) * this.zoom) }); } catch {}
+  // a camada de cima só fica visível quando tem algo desenhado (um canvas da tela inteira custa a cada quadro)
+  get octx() {
+    if (!this._ovOn) { this._ovOn = true; this.overlay.style.visibility = ''; }
+    return this._octx;
   }
 
   setLowLatency(v) { setPref('lowLatency', !!v); this._makeOverlay(!!v); return this.lowLatency; }
@@ -855,6 +934,7 @@ export class Editor {
     const pt = this._pagePoint(e, i);
     const g = { kind: 'draw', tool, pointerId: e.pointerId, ptrType: e.pointerType, pageIndex: i, page: p, start: pt, last: pt, moved: false };
     this.gesture = g;
+    this._vr = this.viewer.getBoundingClientRect();
 
     if (tool === 'pen' || tool === 'pencil' || tool === 'marker') {
       const c = this.cfg[tool];
@@ -907,7 +987,7 @@ export class Editor {
         g.obj.pts.push([q.x, q.y, pr]);
       }
       this._drawLive();
-      if (g.obj.tool !== 'marker') this._inkTrail(e, g);
+      this._drawPredicted(e, g);
     } else if (g.tool === 'eraser') {
       for (const ce of list) this._eraseAt(g, this._pagePoint(ce, g.pageIndex));
       this._drawEraserCursor(g.pageIndex, pt);
@@ -925,6 +1005,8 @@ export class Editor {
     const g = this.gesture;
     if (g?.stats?.n > 3) { const st = g.stats; this.hooks.onPenStats?.({ ev: st.n, gap: st.gaps / st.n, max: st.max, work: st.work / st.n, ptsPerEv: st.pts / st.n }); }
     this.gesture = null;
+    this._vr = null;
+    this._dropPred();
     if (e.pointerType === 'pen') this.activePen = null;
     if (!g) return;
     if (g.tool === 'learn') { this.hooks.onLearn?.(0, null, e, 'up'); return; }
@@ -949,17 +1031,18 @@ export class Editor {
         const n = { t: 'shape', color: g.obj.color, size: Math.max(0.8, g.obj.size * (g.tool === 'pencil' ? 0.9 : 0.75)), fill: null, ...r, id: newId() };
         this._clearOverlay();
         this._setObjs(p, [...p.objs, n]);
-        this._inkAdd(p, n, { skipDetail: !!g.onDetail });
-        if (g.onDetail) { const v = this.views.get(p.id); if (v) this._composeDetail(v); }
+        this._inkAdd(p, n);
+        this._retireLive(g, this.views.get(p.id));
         if (n.kind === 'curve' || n.kind === 'line' || n.kind === 'arrow') this._startShapeEdit(p, n.id);
         return;
       }
     }
     if (g.obj?.t === 'stroke') {
-      if (cancel && g.obj.pts.length < 3) { this._clearOverlay(); if (g.onDetail) { const v = this.views.get(p.id); if (v) this._composeDetail(v); } return; }
+      if (cancel && g.obj.pts.length < 3) { this._clearOverlay(); this._retireLive(g, null); return; }
       const o = { ...g.obj, id: newId(), pts: simplifyPts(g.obj.pts, 0.08 / Math.max(0.5, this.zoom)) };
       this._setObjs(p, [...p.objs, o]);
-      this._inkAdd(p, o, { skipDetail: !!g.onDetail });
+      this._inkAdd(p, o);
+      this._retireLive(g, this.views.get(p.id));
       this._clearOverlay();
     } else if (g.tool === 'eraser') {
       this._clearOverlay();
@@ -1008,7 +1091,7 @@ export class Editor {
     const r = recognize(g.obj.pts);
     if (!r) return;
     g.snapped = true;
-    if (g.onDetail) { const v = this.views.get(g.page.id); if (v) this._composeDetail(v); g.onDetail = false; }
+    this._retireLive(g, null); g.tiles = null; this._dropPred();
     g.obj = { t: 'shape', color: g.obj.color, size: Math.max(0.8, g.obj.size * (g.tool === 'pencil' ? 0.9 : 0.75)), fill: null, ...r };
     this._drawLiveObj(g.pageIndex, g.obj);
     if (r.kind === 'line' || r.kind === 'arrow') this._drawAngle(g.pageIndex, this._lineSnap(g.page, r.x1, r.y1, r.x2, r.y2));
@@ -1063,7 +1146,8 @@ export class Editor {
   _cancelDraw() {
     const g = this.gesture;
     if (g) clearTimeout(g.holdT);
-    if (g?.onDetail) { const v = this.views.get(g.page.id); if (v) this._composeDetail(v); }
+    if (g) { this._retireLive(g, null); this._dropPred(); }
+    this._vr = null;
     if (g?.tool === 'eraser' && g.removed.size) { g.page.objs = g.before; this._refreshPage(g.page); }
     if (g?.tool === 'move' || g?.tool === 'scale') { this.sel.moving = false; this._refreshPage(this.pageById(this.sel.pageId)); this._placeSelection(); }
     this.gesture = null;
@@ -1102,10 +1186,12 @@ export class Editor {
 
   // ---------- overlay (pré-visualização ao vivo) ----------
   _clearOverlay() {
+    if (!this._ovOn) return;
     this.overlay.style.opacity = '';
-    const c = this.octx;
+    const c = this._octx;
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.clearRect(0, 0, this.overlay.width, this.overlay.height);
+    this._ovOn = false; this.overlay.style.visibility = 'hidden';
   }
 
   _overlayFor(i) {
@@ -1134,20 +1220,65 @@ export class Editor {
       });
       return;
     }
-    // caminho rápido: escreve direto na camada de detalhe (opaca, baixa latência), que já é o desenho final
-    const v = this.views.get(g.page.id), d = v?.dt;
-    if (d && d.z === this.zoom && (g.onDetail || !g.liveN)) {
-      const dc = d.c.getContext('2d');
-      dc.setTransform(d.s, 0, 0, d.s, -d.x * d.s, -d.y * d.s);
-      drawStrokeSegs(dc, g.obj, g.liveN || 0);
-      g.onDetail = true;
-      g.liveN = n;
-      return;
+    const v = this.views.get(g.page.id);
+    if (!v) return;
+    if (!g.tiles) g.tiles = new Map();
+    const o = g.obj, pts = o.pts, from = g.liveN || 0, z = this.zoom, d = this.dpr, s = d * z;
+    const rad = o.size * z + 2;
+    const need = new Set();
+    for (let k = from; k < n; k++) {
+      const a = pts[k ? k - 1 : 0], b = pts[k];
+      const x0 = Math.floor((Math.min(a[0], b[0]) * z - rad) / TILE), x1 = Math.floor((Math.max(a[0], b[0]) * z + rad) / TILE);
+      const y0 = Math.floor((Math.min(a[1], b[1]) * z - rad) / TILE), y1 = Math.floor((Math.max(a[1], b[1]) * z + rad) / TILE);
+      for (let tx = Math.max(0, x0); tx <= x1; tx++) for (let ty = Math.max(0, y0); ty <= y1; ty++) need.add(tx + ',' + ty);
     }
-    const ctx = this._overlayFor(g.pageIndex);
-    if (!g.liveN) { this._clearOverlay(); this._overlayFor(g.pageIndex); }
-    drawStrokeSegs(ctx, g.obj, g.liveN || 0);
+    for (const key of need) {
+      const [tx, ty] = key.split(',').map(Number);
+      const t = this._liveTile(g, v, tx, ty);
+      t.ctx.setTransform(s, 0, 0, s, -tx * TILE * d, -ty * TILE * d);
+      drawStrokeSegs(t.ctx, o, from);
+    }
     g.liveN = n;
+  }
+
+  // Ponta prevista: o Chrome estima onde a caneta vai estar no próximo quadro; um pedacinho curto é desenhado
+  // num canvas pequeno à parte (apagado e refeito a cada quadro), o que esconde parte do atraso da tela.
+  _drawPredicted(e, g) {
+    const pe = e.getPredictedEvents?.();
+    const o = g.obj;
+    if (!pe?.length || o.tool === 'marker' || !g.tiles) return this._dropPred();
+    const last = o.pts[o.pts.length - 1];
+    const q = this._pagePoint(pe[pe.length - 1], g.pageIndex);
+    const z = this.zoom, d = this.dpr;
+    let dx = (q.x - last[0]) * z, dy = (q.y - last[1]) * z;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.5) return this._dropPred();
+    const MAXL = 14;
+    if (len > MAXL) { dx *= MAXL / len; dy *= MAXL / len; }
+    const v = this.views.get(g.page.id);
+    if (!v) return;
+    const S = 48;
+    let pr = this._pred;
+    if (!pr || pr.c.parentNode !== v.el || pr.dpr !== d) {
+      if (pr) pr.c.remove();
+      const c = document.createElement('canvas');
+      c.className = 'live';
+      c.width = c.height = Math.ceil(S * d);
+      c.style.cssText = `left:0;top:0;width:${S}px;height:${S}px`;
+      v.el.appendChild(c);
+      pr = this._pred = { c, ctx: c.getContext('2d'), dpr: d };
+    }
+    const ox = last[0] * z - S / 2, oy = last[1] * z - S / 2;
+    const ctx = pr.ctx;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, pr.c.width, pr.c.height);
+    ctx.setTransform(d, 0, 0, d, 0, 0);
+    ctx.strokeStyle = o.color; ctx.lineCap = 'round';
+    ctx.lineWidth = strokeWidth(o, last[2]) * z;
+    ctx.beginPath(); ctx.moveTo(S / 2, S / 2); ctx.lineTo(S / 2 + dx, S / 2 + dy); ctx.stroke();
+    pr.c.style.transform = `translate(${ox}px,${oy}px)`;
+    pr.c.style.visibility = '';
+    if (pr.c.nextSibling) v.el.appendChild(pr.c);
   }
 
   _drawLiveObj(i, o) {
