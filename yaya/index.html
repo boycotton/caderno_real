@@ -336,7 +336,7 @@ function render(){
     if(!live&&me!==G.turn)st=`Mande o resultado para ${nm(ot)}.`;
   }else if(locked)st='Você só consegue assistir. Peça para quem criou o jogo te convidar como Editor.';
   else if(live&&!synced)st='Conectando...';
-  else if(offline)st='Sem internet. Tentando de novo...';
+  else if(offline)st='Sem conexão. Tentando de novo...';
   else if(live&&!seats[ot].token)st='Mande o convite. Quando o outro entrar, o jogo começa aqui.';
   else if(my&&!rolling){
     if(sel>=0)st=NAMES[sel]+': '+DESC[sel];
@@ -456,13 +456,16 @@ async function openRoom(id){
     const c=mqtt.connect(u,{clientId:'yaya_'+Math.random().toString(36).slice(2,12),clean:true,keepalive:30,reconnectPeriod:2000,connectTimeout:8000,resubscribe:false});
     c.on('connect',()=>{
       c.got={};netState();
-      c.subscribe(PRE()+'+',{qos:1},er=>{if(er)return;setTimeout(()=>{
+      c.subscribe(PRE()+'+',{qos:1},er=>{if(er)return;c.publish(PRE()+'oi',token,{qos:1});setTimeout(()=>{
         c.ok=true;for(const k in docs)if((c.got[k]||0)<docs[k].v)send(c,k);
         if(Object.keys(docs).length||cl.every(x=>x.ok))settle();else setTimeout(settle,4000);
-      },900)});
+      },1500)});
     });
     c.on('message',(t,m)=>{
-      const k=t.slice(PRE().length);if(!['game','seat0','seat1'].includes(k)||m.length>4000)return;
+      const k=t.slice(PRE().length);
+      /* quem chega diz 'oi'; quem já está responde com a partida, pois nem todo servidor guarda mensagens */
+      if(k==='oi'){if(m.toString()!==token)for(const x in docs)send(c,x);return}
+      if(!['game','seat0','seat1'].includes(k)||m.length>4000)return;
       let e;try{e=JSON.parse(m.toString())}catch{return}
       if(!e||!Number.isFinite(e.v)||!e.d||typeof e.d!=='object'||(k!=='game'&&e.v>Date.now()+864e5)||(k==='game'&&!clean(e.d)))return;
       if(c.got)c.got[k]=Math.max(c.got[k]||0,e.v);
